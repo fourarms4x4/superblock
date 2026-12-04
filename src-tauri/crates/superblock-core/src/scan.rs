@@ -142,6 +142,8 @@ struct Ctx<'a> {
     progress: &'a Progress,
     g: Globals,
     exclude: HashSet<String>,
+    /// Mount table for this scan, read once: workers borrow it, they never lock.
+    fs: fsys::Devices,
 }
 
 struct Tree {
@@ -154,7 +156,7 @@ fn walk(ctx: &Ctx, path: &str, name: String, depth: u16, dev: u64) -> Tree {
     if ctx.progress.cancel.load(Relaxed) {
         return Tree { node, kids: Vec::new() };
     }
-    let entries = match fsys::list_dir(path, dev) {
+    let entries = match ctx.fs.list_dir(path, dev) {
         Ok(e) => e,
         Err(_) => {
             node.denied = true;
@@ -322,6 +324,7 @@ pub fn run(roots: &[String], exclude: &[String], progress: &Progress) -> Scan {
             links: Mutex::new(HashSet::new()),
         },
         exclude: exclude.iter().map(|p| fsys::norm_key(p)).collect(),
+        fs: fsys::Devices::new(),
     };
 
     // Directory listing is I/O bound; more threads than cores keeps NVMe queues full.
@@ -334,12 +337,12 @@ pub fn run(roots: &[String], exclude: &[String], progress: &Progress) -> Scan {
     let tree = pool.install(|| {
         if roots.len() == 1 {
             let r = &roots[0];
-            walk(&ctx, r, r.clone(), 0, fsys::device_of(r))
+            walk(&ctx, r, r.clone(), 0, ctx.fs.device_of(r))
         } else {
             // One synthetic root with each drive as a child, scanned in parallel.
             let mut kids: Vec<Tree> = roots
                 .par_iter()
-                .map(|r| walk(&ctx, r, r.clone(), 1, fsys::device_of(r)))
+                .map(|r| walk(&ctx, r, r.clone(), 1, ctx.fs.device_of(r)))
                 .collect();
             kids.retain(|k| !k.node.denied || k.node.size > 0);
             let mut node = Node { name: ALL_DRIVES.to_string(), ..Default::default() };

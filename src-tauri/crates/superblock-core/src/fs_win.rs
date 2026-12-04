@@ -101,8 +101,25 @@ pub fn list_dir(dir: &str, _dev: u64) -> Result<Vec<RawEntry>, u32> {
 }
 
 /// Windows never needs to stop at a filesystem boundary inside a drive letter.
-pub fn device_of(_path: &str) -> u64 {
-    0
+/// `Devices` exists so the scanner has one shape on every platform.
+pub struct Devices;
+
+impl Devices {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn device_of(&self, _path: &str) -> u64 {
+        0
+    }
+    pub fn list_dir(&self, dir: &str, dev: u64) -> Result<Vec<RawEntry>, u32> {
+        list_dir(dir, dev)
+    }
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub fn disk_space(root: &str) -> Option<(u64, u64)> {

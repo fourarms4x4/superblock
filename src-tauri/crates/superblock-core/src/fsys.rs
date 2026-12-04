@@ -34,9 +34,9 @@ pub struct Drive {
 }
 
 #[cfg(windows)]
-pub use crate::fs_win::{device_of, disk_space, list_dir, list_drives};
+pub use crate::fs_win::{Devices, disk_space, list_drives};
 #[cfg(unix)]
-pub use crate::fs_unix::{device_of, disk_space, list_dir, list_drives};
+pub use crate::fs_unix::{Devices, disk_space, list_drives};
 
 /// Path separator for joining child paths.
 #[cfg(windows)]
