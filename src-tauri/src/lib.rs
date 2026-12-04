@@ -108,7 +108,9 @@ fn start_scan(app: AppHandle, state: State<'_, AppState>, key: String, roots: Ve
         };
 
         // Only catches in dev builds (release aborts on panic, see BusyGuard).
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan::run(&roots, &exclude, &progress)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan::run(&roots, &exclude, &progress, scan::now_unix())
+        }));
         // Always release the ticker: a panicking scan must not leave it emitting forever.
         done.store(true, Relaxed);
         let _ = ticker.join();
@@ -219,37 +221,124 @@ fn get_growth(state: State<'_, AppState>) -> Option<history::Growth> {
 }
 
 /// Moves a scanned folder to the Recycle Bin / Trash (never a permanent delete),
-/// then takes it out of the scan so every view updates without rescanning.
+/// then takes it out of every cached scan that counted it so every view updates
+/// without rescanning.
+///
+/// Both the tally walk and the move touch the disk, so they run on the blocking
+/// pool: a sync command would run them on Tauri's main thread and freeze the
+/// window for as long as the folder takes to walk and move.
 #[tauri::command]
-fn trash_folder(state: State<'_, AppState>, id: u32) -> Result<query::Summary, String> {
-    // A completing scan replaces the whole result; mutating mid-scan would be overwritten.
-    if state.busy.load(Relaxed) {
-        return Err("A scan is running".to_string());
-    }
-    let path = with_scan(&state, |s| {
-        (id != 0 && (id as usize) < s.nodes.len() && !s.nodes[id as usize].removed).then(|| s.path_of(id))
-    })?
-    .ok_or("That folder is no longer in the scan")?;
-    trash::delete(&path).map_err(|e| format!("Could not move {path} to the trash: {e}"))?;
-    let key = state.current.read().clone().ok_or("No scan yet")?;
+async fn trash_folder(app: AppHandle, id: u32) -> Result<query::Summary, String> {
+    // Everything the blocking work needs is copied out of the scan first: the
+    // read guard must not live across the await, and `State` cannot be moved
+    // into another thread.
+    let (key, path, scanned, scanned_at, exclude) = {
+        let state = app.state::<AppState>();
+        // A completing scan replaces the whole result; mutating mid-scan would be overwritten.
+        if state.busy.load(Relaxed) {
+            return Err("A scan is running".to_string());
+        }
+        let key = state.current.read().clone().ok_or("No scan yet")?;
+        let scans = state.scans.read();
+        let s = &scans.get(&key).ok_or("No scan yet")?.scan;
+        if id == 0 || id as usize >= s.nodes.len() || s.nodes[id as usize].removed {
+            return Err("That folder is no longer in the scan".into());
+        }
+        (key, s.path_of(id), s.nodes[id as usize].size, s.scanned_at, s.excluded.clone())
+    };
+    // Extensions, bytes by month, the age × type matrix and the cloud totals are
+    // global — nothing on a node can un-count them, so a folder that left the disk
+    // kept showing up in the Types, Age and Overview views. Tally it once, before
+    // it moves: one metadata walk of that folder, not a rescan of the root.
+    //
+    // The walk is bucketed against the scan's own `scanned_at`, never `now_unix()`:
+    // it rebuilds the same months[] and age buckets the scan filled, so a folder
+    // trashed after a month boundary still lands where the scan counted it.
+    //
+    // Exclusions are the scan's list for the same reason: a skipped folder inside
+    // this one was never added to the totals, so the tally must skip it too.
+    //
+    // Hard links: this walk dedups them against itself only, while the scan
+    // deduped across every root — a link whose twin sits outside this folder was
+    // counted under the twin's path, so its bytes can come off twice. Noted, not
+    // fixed: see `Scan::subtract_trashed`.
+    let walk_path = path.clone();
+    let tally = tauri::async_runtime::spawn_blocking(move || {
+        let gone = scan::run(std::slice::from_ref(&walk_path), &exclude, &scan::Progress::new(), scanned_at);
+        trash::delete(&walk_path)
+            .map_err(|e| format!("Could not move {walk_path} to the trash: {e}"))?;
+        Ok::<scan::Scan, String>(gone)
+    })
+    .await
+    .map_err(|e| format!("Could not move {path} to the trash: {e}"))??;
+
+    let state = app.state::<AppState>();
     let mut scans = state.scans.write();
-    // Other targets that overlap the folder (All drives, its drive, a folder inside it)
-    // still count it. Forget them, so opening one asks to scan instead of showing stale data.
-    scans.retain(|k, c| k == &key || !c.scan.roots.iter().any(|r| overlaps(r, &path)));
-    let s = &mut scans.get_mut(&key).ok_or("No scan yet")?.scan;
-    s.remove(id);
-    Ok(query::summary(s))
+
+    // Every cached target that holds this folder is now wrong in the same four
+    // aggregates — the target on screen, "All drives", and the drive or parent
+    // folder it was scanned under all counted the same bytes. Subtract the one
+    // tally from each tree that counted the folder, measured against that scan's
+    // own size for it, and remove the node there.
+    //
+    // `find_path` reads the live tree, so a rescan that finished while the folder
+    // moved is handled: if it counted the folder the tally still comes off, and
+    // if it already saw the trash the folder is no longer in it. A scan whose
+    // tree does not contain the folder (another drive, a sibling, or a path it
+    // excluded) is left alone.
+    //
+    // The tally is bucketed in the trashing scan's terms. Another cached target
+    // made in the same session usually shares the month bucket and the exclusion
+    // list; one scanned across a month boundary, or with different exclusions
+    // inside this folder, can put these bytes slightly off until its next scan.
+    let on_disk = tally.nodes.first().map(|n| n.size).unwrap_or(0);
+    let mut summary = None;
+    for (k, c) in scans.iter_mut() {
+        // Cheap reject first: a target that shares no path with the folder
+        // cannot hold it.
+        if !c.scan.roots.iter().any(|r| overlaps(r, &path)) {
+            continue;
+        }
+        let Some(found) = c.scan.find_path(&path) else { continue };
+        // The scan root itself is the folder being trashed: all of that target
+        // is gone, and the retain below forgets it.
+        if found == 0 {
+            continue;
+        }
+        // The size the trashing scan counted when the move started; a scan that
+        // was replaced mid-move is compared against its own node instead.
+        let counted = if k == &key && found == id { scanned } else { c.scan.nodes[found as usize].size };
+        c.scan.remove(found);
+        // If the folder changed size since the scan, the fresh tally is not what
+        // that scan counted; leave its global totals alone rather than skew them.
+        if scan::Scan::comparable_tally(counted, on_disk) {
+            c.scan.subtract_trashed(&tally);
+        }
+        if k == &key {
+            summary = Some(query::summary(&c.scan));
+        }
+    }
+    // A target whose root sits inside the trashed folder has nothing left on
+    // disk, and no tally of an ancestor can repair a subtree: forget it, so
+    // opening one asks to scan instead of showing data that is in the trash.
+    // Targets that contain the folder were updated above; unrelated ones, and
+    // ones that excluded it, stay as they are.
+    scans.retain(|k, c| k == &key || !c.scan.roots.iter().any(|r| is_inside(r, &path)));
+    let s = scans.get(&key).ok_or("No scan yet")?;
+    Ok(summary.unwrap_or_else(|| query::summary(&s.scan)))
 }
 
 /// True when one path contains the other (or they are the same).
 fn overlaps(root: &str, path: &str) -> bool {
-    let (a, b) = (fsys::norm_key(root), fsys::norm_key(path));
+    is_inside(root, path) || is_inside(path, root)
+}
+
+/// True when `inner` is `outer` itself or sits below it.
+fn is_inside(inner: &str, outer: &str) -> bool {
+    let (inner, outer) = (fsys::norm_key(inner), fsys::norm_key(outer));
     // Only the platform separator splits: on macOS and Linux '\' is a filename character.
-    let inside = |outer: &str, inner: &str| {
-        let outer = outer.trim_end_matches(fsys::SEP);
-        inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with(fsys::SEP))
-    };
-    inside(&a, &b) || inside(&b, &a)
+    let outer = outer.trim_end_matches(fsys::SEP);
+    inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with(fsys::SEP))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

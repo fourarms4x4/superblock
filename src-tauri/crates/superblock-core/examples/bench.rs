@@ -13,7 +13,7 @@ fn main() {
     let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1)).cloned();
 
     let progress = scan::Progress::new();
-    let s = scan::run(std::slice::from_ref(&root), &[], &progress);
+    let s = scan::run(std::slice::from_ref(&root), &[], &progress, scan::now_unix());
     let sum = query::summary(&s);
     println!(
         "{}: {:.2} GB in {} files, {} folders, {} denied, {} ms",
